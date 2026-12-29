@@ -1,0 +1,14 @@
+# Local runtime outputs
+src/logs/
+*.log
+
+# Local backups / private snapshots
+_backup/
+*.bak
+*.bak-*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

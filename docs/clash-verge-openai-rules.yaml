@@ -1,0 +1,27 @@
+# Clash Verge Rev / Mihomo 规则增强示例：OpenAI / ChatGPT 域名强制走代理组
+#
+# 适用场景：
+#   订阅自带规则通常为  GEOSITE,CN,DIRECT → GEOIP,CN,DIRECT → MATCH,<代理组>。
+#   在部分国内网络环境下 chatgpt.com 会被解析到国内 IP，从而命中 GEOIP,CN,DIRECT
+#   被送去直连并超时，表现为 Codex 报 ERR_CONNECTION_CLOSED、
+#   "workspace routing discovery failed" 或“无法加载工作空间设置”。
+#
+# 用法（Clash Verge Rev）：
+#   1. 打开当前订阅 → 右键“编辑规则”（或“规则增强”）。
+#   2. 把下面的规则粘贴到 `prepend:` 下，并把 `PROXY_GROUP` 换成你的代理组名
+#      （例如 IpEqual、Proxy、节点选择 等）。
+#   3. 保存并重启 Clash Verge（或重新加载配置）。
+#   4. 验证：Clash 日志里 chatgpt.com 的流量应显示
+#      `match DomainSuffix(chatgpt.com) using <代理组>`，而不是 DIRECT。
+#
+# 注意：不同订阅的规则增强需要分别编辑；切换订阅后需重新确认规则存在。
+
+prepend:
+  # --- OpenAI / ChatGPT ---
+  - DOMAIN-SUFFIX,chatgpt.com,PROXY_GROUP
+  - DOMAIN-SUFFIX,openai.com,PROXY_GROUP
+  - DOMAIN-SUFFIX,chat.com,PROXY_GROUP
+  - DOMAIN-SUFFIX,oaistatic.com,PROXY_GROUP
+  - DOMAIN-SUFFIX,oaiusercontent.com,PROXY_GROUP
+  - DOMAIN-SUFFIX,openaiapi-site.azureedge.net,PROXY_GROUP
+  - DOMAIN-SUFFIX,chatgpt.livekit.cloud,PROXY_GROUP
