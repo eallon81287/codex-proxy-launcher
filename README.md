@@ -307,5 +307,3 @@ A small Windows launcher for the Codex desktop app. It detects the Windows syste
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\src\Install-Shortcut.ps1
 ```
-
-Non-official project, not affiliated with OpenAI. No data is collected or uploaded.
