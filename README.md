@@ -1,114 +1,106 @@
-# Codex Proxy Launcher (Windows)
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="src/assets/codex-proxy-white.png">
+    <img src="src/assets/codex-proxy.png" width="112" alt="Codex Proxy Launcher">
+  </picture>
 
-在 Windows 上用可用的本地代理启动 Codex 桌面版的轻量启动器：自动识别系统代理（或显式指定 / 无代理模式），彻底退出旧实例，注入代理环境变量，并读取日志确认账号就绪。
+  <h1>Codex Proxy Launcher</h1>
 
-A small Windows launcher for the Codex desktop app that detects the Windows system proxy (or takes an explicit / no-proxy mode), cleanly restarts stale Codex processes, injects proxy environment variables, and verifies startup via local logs.
+  <p><strong>让 Codex 桌面版稳定走你的系统代理。</strong></p>
+  <p>自动识别系统代理 · 清理旧实例 · 注入代理环境变量 · 启动后日志自检</p>
 
-> 非 OpenAI 官方项目，与 OpenAI 无关联。脚本只在本机运行，不收集、不上传任何数据。
+  <p>
+    <a href="https://github.com/eallon81287/codex-proxy-launcher/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-22c55e?style=flat-square" alt="Release v0.2.0"></a>
+    <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9?style=flat-square" alt="Platform: Windows 10 / 11">
+    <img src="https://img.shields.io/badge/PowerShell-5.1%20%7C%207%2B-6366f1?style=flat-square" alt="PowerShell 5.1 / 7+">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="License: MIT"></a>
+  </p>
 
----
+  <p>
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#核心功能">核心功能</a> ·
+    <a href="#支持的代理">代理支持</a> ·
+    <a href="#codex-更新适配">更新适配</a> ·
+    <a href="#参数">参数</a> ·
+    <a href="#常见问题">常见问题</a>
+  </p>
 
-## 它解决什么问题
-
-1. **Codex 桌面版不会在所有网络栈上使用 Windows 系统代理**
-   Electron 渲染进程会走系统代理，但 Rust 后端（`codex.exe`）在没有 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量时会尝试直连 `chatgpt.com`。直连不可用时会出现：
-   - `workspace routing discovery failed`
-   - `ERR_CONNECTION_CLOSED` / `chatgpt_pubsub_connection_failed`
-   - 对话能打开一个、切其它对话提示“无法加载工作空间设置，请重试以继续聊天”
-
-2. **只设进程环境变量而不清理旧实例会失效**
-   如果 Codex 已经在托盘/后台运行，再点带代理的快捷方式只是把旧窗口调到前台，旧进程不会获得新的环境变量。必须彻底退出旧进程后再带代理启动。
-
-3. **Codex 更新后可能新增常驻服务、子进程和入口路径**
-   例如新版注册了 Windows 服务 `CodexSandboxService.OpenAI.Codex`（进程 `codex-windows-sandbox-service.exe`，SYSTEM 权限，位于 Session 0），不能也不应被用户态启动器结束。本脚本通过“Session 0 跳过 + 进程树识别 + 包安装路径匹配”自动适配，详见下文“Codex 更新后如何保持有效”。
-
-4. **Clash 等规则可能把 `chatgpt.com` 误判为直连**
-   订阅默认规则常见顺序为 `GEOSITE,CN,DIRECT → GEOIP,CN,DIRECT → MATCH,<代理组>`；若 `chatgpt.com` 被本地 DNS 解析到国内 IP，就会命中 `GEOIP,CN,DIRECT` 直连超时。示例修复规则见 [`docs/clash-verge-openai-rules.yaml`](docs/clash-verge-openai-rules.yaml)。
-
----
-
-## 功能
-
-- 代理来源按优先级解析：`-ProxyUrl` → Windows 系统代理（WinINET 注册表）→ 继承的 `HTTP(S)_PROXY` / `ALL_PROXY` 环境变量 → 无静态代理（TUN / VPN / 直连）
-- 支持 HTTP 代理（`HTTP_PROXY` / `HTTPS_PROXY`）和尽力而为的 SOCKS（`ALL_PROXY`），支持 IPv6 字面量地址
-- 校验代理端口 TCP 可达；`NO_PROXY` 自动合并默认本地网段、既有变量与系统“忽略代理”列表
-- 启动前自动结束当前用户会话内的旧 Codex 进程（含托盘驻留、子进程），跳过 Session 0 系统服务（如 `codex-windows-sandbox-service`）；可用 `-NoCleanup` 关闭该行为
-- 自动寻找 Codex 入口：WindowsApps 别名 → `OpenAI.Codex` 安装包内 `app\ChatGPT.exe` / `app\Codex.exe`
-- 启动后递归扫描 `%LOCALAPPDATA%\Codex\Logs` 最新日志，检查 `hasAccount=true` / `workspace routing discovery failed`（不假设日期目录结构）
-- `-Diagnose` 只读诊断模式：输出 Codex 版本、入口、代理解析、匹配进程、日志目录，便于反馈 Issue
-- 日志写入 `src\logs\launcher.log`，代理凭据自动打码
-- 一键安装桌面快捷方式，图标存放在项目内，Codex 更新导致 WindowsApps 路径变化时图标不会失效
-- 附带 Clash Verge / Mihomo 的 OpenAI 域名分流示例
+  <p><sub>非 OpenAI 官方项目，与 OpenAI 无关联。脚本只在本机运行，不收集、不上传任何数据。</sub></p>
+</div>
 
 ---
 
-## 目录结构
+## 为什么需要它
 
-```text
-.
-├─ src/
-│  ├─ Start-CodexWithSystemProxy.ps1   # 主程序（PowerShell 5.1+）
-│  ├─ Start-CodexWithSystemProxy.cmd   # 双击入口（供快捷方式调用）
-│  ├─ Install-Shortcut.ps1             # 创建/更新桌面快捷方式
-│  ├─ assets/
-│  │  └─ codex-proxy.ico               # 固定图标
-│  └─ logs/                            # 运行日志（Git 忽略）
-├─ docs/
-│  └─ clash-verge-openai-rules.yaml    # Clash 规则增强示例
-├─ _backup/                            # 本地原始备份（Git 忽略）
-├─ CHANGELOG.md
-├─ LICENSE
-└─ README.md
-```
+| 常见症状 | 根因 | 启动器怎么处理 |
+| --- | --- | --- |
+| `workspace routing discovery failed`、`ERR_CONNECTION_CLOSED`、`chatgpt_pubsub_connection_failed` | Electron 渲染进程会走系统代理，但 Rust 后端 `codex.exe` 未继承 `HTTP_PROXY` / `HTTPS_PROXY` 时尝试直连 `chatgpt.com` | 启动前注入 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` |
+| 一个对话能打开，切换其他对话提示“无法加载工作空间设置，请重试以继续聊天” | 部分请求直连超时，或代理规则把 `chatgpt.com` 误判为直连 | 注入代理环境变量，并附 Clash 分流修复示例 |
+| 点了带代理的快捷方式仍然不生效 | 旧 Codex 实例还在托盘/后台运行，只是被调到前台，拿不到新环境变量 | 先温和关闭窗口，再强制结束残留进程并确认清零 |
+| Codex 更新后启动器失效 | 新增 Session 0 系统服务、子进程，或安装入口路径随版本变化 | 跳过 Session 0、按进程树识别子进程、动态探测入口 |
+| Clash 日志出现 `dial DIRECT (match GeoIP/cn) ... chatgpt.com:443 i/o timeout` | 订阅规则 `GEOIP,CN,DIRECT` 把解析到国内 IP 的 `chatgpt.com` 送去直连 | 在 `prepend` 中加入 OpenAI 域名强制走代理组 |
 
 ---
 
-## 系统要求
+## 核心功能
 
-- Windows 10 / 11
-- Windows PowerShell 5.1 或 PowerShell 7+
-- 已安装 Codex 桌面版（Microsoft Store：`OpenAI.Codex`）
-- 可用的本地 HTTP/mixed 代理，或 TUN/VPN 透明代理
+| | |
+| --- | --- |
+| **多级代理回退链**<br>按 `-ProxyUrl` → Windows 系统代理（WinINET 注册表）→ 继承的 `HTTP(S)_PROXY` / `ALL_PROXY` → 无静态代理依次解析，不写死端口号。 | **HTTP + SOCKS + IPv6**<br>支持 HTTP 代理与尽力而为的 SOCKS（`ALL_PROXY`）；支持 `http://user:pass@host:port` 和 `http://[::1]:7897`。 |
+| **端口可达性检查**<br>启动前校验代理端口 TCP 可达；`NO_PROXY` 自动合并默认本地网段、既有变量和系统“忽略代理”列表。 | **干净的进程重启**<br>结束当前用户会话内的旧 Codex 进程（含托盘驻留、子进程），跳过 Session 0 系统服务；可用 `-NoCleanup` 关闭。 |
+| **自动探测入口**<br>依次查找 WindowsApps 别名与 `OpenAI.Codex` 安装包内的 `app\ChatGPT.exe` / `app\Codex.exe`。 | **启动后日志自检**<br>递归扫描 `%LOCALAPPDATA%\Codex\Logs` 最新日志，检查 `hasAccount=true` 与 `workspace routing discovery failed`。 |
+| **只读诊断模式**<br>`-Diagnose` 输出 Codex 版本、入口、代理解析、匹配进程与日志目录，方便反馈 Issue。 | **日志与凭据安全**<br>日志写入 `src\logs\launcher.log`，代理 URL 中的账号密码自动打码为 `***@`。 |
+| **固定快捷方式图标**<br>`Install-Shortcut.ps1` 一键创建桌面快捷方式，图标存放在项目内，不受 WindowsApps 版本目录变化影响。 | **Clash 规则示例**<br>附带 Clash Verge / Mihomo 的 OpenAI 域名分流增强示例，直接解决直连超时问题。 |
 
 ---
 
 ## 快速开始
 
+> **适用环境**：Windows 10 / 11 · Windows PowerShell 5.1 或 PowerShell 7+ · 已安装 Codex 桌面版（Microsoft Store：`OpenAI.Codex`）· 可用的本地 HTTP/mixed 代理，或 TUN/VPN 透明代理。
+
+### 1. 创建桌面快捷方式
+
 ```powershell
-# 1) 创建桌面快捷方式（默认名称：Codex (System Proxy)）
+# 默认名称：Codex (System Proxy)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\src\Install-Shortcut.ps1
 
-# 自定义快捷方式名称 / 覆盖已有快捷方式：
+# 自定义名称 / 覆盖已有快捷方式
 powershell -NoProfile -ExecutionPolicy Bypass -File .\src\Install-Shortcut.ps1 -ShortcutName "Codex（系统代理）" -Force
 ```
 
-之后每次双击桌面快捷方式即可，脚本自动完成自检、清理旧进程、带代理启动、日志确认。
+### 2. 双击快捷方式启动
+
+之后每次双击桌面快捷方式即可，脚本自动完成：**自检 → 清理旧进程 → 注入代理 → 启动 Codex → 日志确认**。
 
 ```powershell
-# 直接运行
+# 也可以直接运行双击入口
 .\src\Start-CodexWithSystemProxy.cmd
+```
 
-# 诊断（不杀进程、不启动）
+### 3. 出问题先诊断
+
+```powershell
+# 只读诊断：不杀进程、不启动
 powershell -NoProfile -ExecutionPolicy Bypass -File .\src\Start-CodexWithSystemProxy.ps1 -Diagnose
 ```
 
 ---
 
-## 支持的代理与注意事项
+## 支持的代理
 
 启动器不绑定 Clash，任何能在本机提供端口并开启 Windows“系统代理”的软件都可以用。
 
-| 代理类型 / 场景 | 是否支持 | 说明与注意点 |
+| 代理类型 / 场景 | 支持情况 | 说明与注意点 |
 | --- | --- | --- |
-| Clash Verge Rev / Mihomo / Clash for Windows | ✅ | `mixed-port`（Verge 默认 7897，CFW 常见 7890）是 HTTP+SOCKS 混合端口，直接开启“系统代理”即可，脚本自动读取端口，不写死端口号 |
-| FlClash / v2rayN / NekoBox / NekoRay / sing-box GUI | ✅ | 打开“系统代理”并确认其本地端口为 **HTTP 或 mixed** 类型即可；各软件默认端口不同（常见 7890 / 10808 / 10809 / 2080），脚本从注册表读取，无需改脚本 |
-| 企业 / 校园 HTTP 代理（含认证） | ✅ | 用 `-ProxyUrl "http://user:pass@host:port"` 显式指定；日志会自动把凭据打码成 `***@`。注意凭据会出现在快捷方式参数或命令历史中，公用电脑慎用 |
-| Clash TUN、v2rayN TUN、sing-box TUN、WireGuard、VPN | ✅（无需注入代理） | 这类模式在系统网络层接管流量，通常不会设置系统 HTTP 代理。启动器检测不到静态 HTTP 代理时会**清空代理变量后直接启动**（避免继承到已失效的旧代理变量）；如想强制报错可加 `-RequireProxy` |
-| 仅 SOCKS 端口（如纯 Shadowsocks、`socks=127.0.0.1:1080`） | ⚠️ 尽力而为 | 脚本会设置 `ALL_PROXY=socks5h://...` 并给出警告。Codex 的 Rust/Electron 组件对 SOCKS 支持不保证，推荐改用软件提供的 **HTTP/mixed 端口** 或开启 TUN |
-| 仅 PAC（自动配置脚本）、自动检测代理 | ⚠️ | 脚本不会求值 PAC；检测到 `AutoConfigURL` 时会按无代理方式启动并警告。请在代理软件里改为固定端口系统代理，或用 `-ProxyUrl` 指定 |
-| 代理需要管理员权限 / 监听在别的网段 / 远程代理 | ✅/注意 | TCP 只做可达性检查，不验证上游是否能访问 OpenAI；远程代理需确保防火墙允许且 `NO_PROXY` 不冲突 |
+| Clash Verge Rev / Mihomo / Clash for Windows | 支持 | `mixed-port`（Verge 默认 7897，CFW 常见 7890）是 HTTP+SOCKS 混合端口，直接开启“系统代理”即可，脚本自动读取端口，不写死端口号 |
+| FlClash / v2rayN / NekoBox / NekoRay / sing-box GUI | 支持 | 打开“系统代理”并确认其本地端口为 **HTTP 或 mixed** 类型即可；各软件默认端口不同（常见 7890 / 10808 / 10809 / 2080），脚本从注册表读取，无需改脚本 |
+| 企业 / 校园 HTTP 代理（含认证） | 支持 | 用 `-ProxyUrl "http://user:pass@host:port"` 显式指定；日志会自动把凭据打码成 `***@`。注意凭据会出现在快捷方式参数或命令历史中，公用电脑慎用 |
+| Clash TUN、v2rayN TUN、sing-box TUN、WireGuard、VPN | 支持（无需注入代理） | 这类模式在系统网络层接管流量，通常不会设置系统 HTTP 代理。启动器检测不到静态 HTTP 代理时会**清空代理变量后直接启动**（避免继承到已失效的旧代理变量）；如想强制报错可加 `-RequireProxy` |
+| 仅 SOCKS 端口（如纯 Shadowsocks、`socks=127.0.0.1:1080`） | 部分支持 | 脚本会设置 `ALL_PROXY=socks5h://...` 并给出警告。Codex 的 Rust/Electron 组件对 SOCKS 支持不保证，推荐改用软件提供的 **HTTP/mixed 端口** 或开启 TUN |
+| 仅 PAC（自动配置脚本）、自动检测代理 | 需注意 | 脚本不会求值 PAC；检测到 `AutoConfigURL` 时会按无代理方式启动并警告。请在代理软件里改为固定端口系统代理，或用 `-ProxyUrl` 指定 |
+| 代理需要管理员权限 / 监听在别的网段 / 远程代理 | 需注意 | TCP 只做可达性检查，不验证上游是否能访问 OpenAI；远程代理需确保防火墙允许且 `NO_PROXY` 不冲突 |
 
-通用注意点：
+### 通用注意点
 
 1. **`HTTPS_PROXY` 的值应是 `http://127.0.0.1:端口`，不是 `https://...`**
    绝大多数本地代理对 HTTPS 的处理方式是 HTTP CONNECT 隧道；把 `HTTPS_PROXY` 设成 `https://` 会变成对代理端口再发起 TLS，通常会握手失败。脚本已统一写成 `http://host:port`。
@@ -127,7 +119,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\src\Start-CodexWithSystemP
 
 ---
 
-## Codex 更新后如何保持有效
+## Codex 更新适配
 
 Codex 是闭源、自动更新的应用，启动器无法控制它，只能**减少对内部实现的假设**并让失败模式可降级。本项目已采用：
 
@@ -140,7 +132,8 @@ Codex 是闭源、自动更新的应用，启动器无法控制它，只能**减
 | 日志字段变化（`hasAccount=true` 等未公开字段） | 把日志检查当硬性成功条件 | 启动后检查只作为 **best-effort 提示**：命中即“自检通过”，超时只给 WARN，不影响启动；可用 `-NoPostCheck` 关闭 |
 | 应用内自动更新后自行重启 | 新进程可能脱离带代理的旧进程树，环境变量丢失 | 更新后重新双击一次“系统代理”快捷方式即可（脚本会自动结束无代理实例再启动）；长期方案见下 |
 
-**更新后如果发现启动器失效，优先这样做：**
+<details>
+<summary><strong>更新后如果发现启动器失效，优先这样做</strong></summary>
 
 1. 运行 `...\Start-CodexWithSystemProxy.ps1 -Diagnose`，检查：
    - 是否能识别到 Codex 版本与入口；
@@ -150,17 +143,22 @@ Codex 是闭源、自动更新的应用，启动器无法控制它，只能**减
 3. 临时绕过：如果新版 Codex 已支持系统代理/环境变量，或你使用的是 TUN 模式，可直接 `-NoProxy` 启动，或先手动 `setx HTTP_PROXY http://127.0.0.1:7897`（用户级环境变量，对所有程序生效）作为过渡。
 4. 如果 Codex 新增了无法识别的进程名，可用 `-ExtraProcessNames` 临时补充，并提 Issue 更新默认规则。
 
-**更彻底的长期方案（可选）：**
+</details>
+
+<details>
+<summary><strong>更彻底的长期方案（可选）</strong></summary>
 
 - **TUN / 虚拟网卡 / 全局透明代理模式**：由代理软件在网络层接管，不依赖任何进程环境变量，Codex 怎么更新都不受影响；代价是通常需要管理员权限、会影响整机流量。如果代理软件支持 TUN，这是对自动更新最免疫的方案。
 - **用户级环境变量**：`setx HTTP_PROXY http://127.0.0.1:7897` / `setx HTTPS_PROXY ...`，任何入口启动 Codex 都生效；代价是所有命令行/开发工具都会走代理，且代理未启动时可能出现莫名其妙的连接失败，所以本项目默认不这么做。
 - **关闭应用内自动更新**（若版本提供该选项）：由用户手动更新并在更新后重跑启动器；不推荐长期停更，仅作为排障手段。
 
+</details>
+
 ---
 
 ## 参数
 
-`src\Start-CodexWithSystemProxy.ps1`：
+### `Start-CodexWithSystemProxy.ps1`
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -180,7 +178,7 @@ Codex 是闭源、自动更新的应用，启动器无法控制它，只能**减
 
 退出码：`0` 成功；`1` 自检或启动失败（详见日志）。
 
-`src\Install-Shortcut.ps1`：
+### `Install-Shortcut.ps1`
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -237,20 +235,48 @@ dial DIRECT (match GeoIP/cn) ... chatgpt.com:443 error: dial tcp ...:443: i/o ti
 
 ## 常见问题
 
-**Q：双击快捷方式后窗口一闪而过，Codex 没打开？**
+### 双击快捷方式后窗口一闪而过，Codex 没打开？
+
 查看 `src\logs\launcher.log` 最后几行；失败时 cmd 窗口会停住并提示日志路径。常见原因：系统代理已开但端口不可达、代理软件没启动、旧进程无法退出。
 
-**Q：日志提示“25 秒内未确认到账号就绪日志”？**
+### 日志提示“25 秒内未确认到账号就绪日志”？
+
 这只是警告，启动本身通常已完成。可能是首次启动较慢、未登录，或 Codex 新版本改了日志字段。检查 `%LOCALAPPDATA%\Codex\Logs\` 最新日志中是否有 `hasAccount=true`。
 
-**Q：我用的是 TUN 模式 / WireGuard，没有系统代理端口？**
+### 我用的是 TUN 模式 / WireGuard，没有系统代理端口？
+
 默认会用无代理方式启动（会清空继承的代理变量），无需额外参数；如果希望没检测到代理就报错，加 `-RequireProxy`。
 
-**Q：Codex 更新后快捷方式图标变白？**
+### Codex 更新后快捷方式图标变白？
+
 旧版快捷方式把图标指向 `WindowsApps\OpenAI.Codex_<版本>`，更新后旧目录消失。本项目的 `Install-Shortcut.ps1` 把图标指向项目内固定的 `src\assets\codex-proxy.ico`，不再受更新影响；旧快捷方式用 `-Force` 覆盖即可。
 
-**Q：会杀错进程吗？**
+### 会杀错进程吗？
+
 脚本跳过 Session 0 系统服务，只按 `ChatGPT` / `codex` / `codex-*` / `node_repl`、可执行文件位于 `OpenAI\Codex` 或 `WindowsApps\OpenAI.Codex_*` 的规则匹配，以及这些进程的子进程中名字/路径符合 Codex 特征者；`conhost`、通用 `node` 等无关进程不会被加入。可用 `-ExtraProcessNames`、`-ExcludeProcessNames` 调整。
+
+---
+
+## 目录结构
+
+```text
+.
+├─ src/
+│  ├─ Start-CodexWithSystemProxy.ps1   # 主程序（PowerShell 5.1+）
+│  ├─ Start-CodexWithSystemProxy.cmd   # 双击入口（供快捷方式调用）
+│  ├─ Install-Shortcut.ps1             # 创建/更新桌面快捷方式
+│  ├─ assets/
+│  │  ├─ codex-proxy.ico               # 快捷方式固定图标
+│  │  ├─ codex-proxy.png               # README 图标（浅色主题）
+│  │  └─ codex-proxy-white.png         # README 图标（深色主题）
+│  └─ logs/                            # 运行日志（Git 忽略）
+├─ docs/
+│  └─ clash-verge-openai-rules.yaml    # Clash 规则增强示例
+├─ _backup/                            # 本地原始备份（Git 忽略）
+├─ CHANGELOG.md
+├─ LICENSE
+└─ README.md
+```
 
 ---
 
@@ -261,7 +287,6 @@ dial DIRECT (match GeoIP/cn) ... chatgpt.com:443 error: dial tcp ...:443: i/o ti
 - 仅支持 Windows（依赖 WinINET 系统代理注册表、PowerShell、`WScript.Shell`）。
 - 不会修改系统/用户级环境变量，也不会常驻后台。
 - 不评估 PAC 脚本；SOCKS 仅尽力而为。
-- 项目图标 `src/assets/codex-proxy.ico` 使用用户提供的黑色交织结形 Logo（已去除白底并转为透明背景，包含 16–256 多尺寸），不包含 OpenAI 官方素材；项目名称中的 “Codex” 仅用于说明适配对象，与 OpenAI 无关联。
 
 ---
 
@@ -272,3 +297,15 @@ dial DIRECT (match GeoIP/cn) ... chatgpt.com:443 error: dial tcp ...:443: i/o ti
 ## 许可证
 
 [MIT](LICENSE)
+
+---
+
+## English
+
+A small Windows launcher for the Codex desktop app. It detects the Windows system proxy (or takes an explicit / no-proxy mode), cleanly restarts stale Codex processes, injects proxy environment variables, and verifies startup via local logs.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\src\Install-Shortcut.ps1
+```
+
+Non-official project, not affiliated with OpenAI. No data is collected or uploaded.
