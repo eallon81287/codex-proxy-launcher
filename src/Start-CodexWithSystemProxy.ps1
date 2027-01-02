@@ -11,18 +11,22 @@
     "ERR_CONNECTION_CLOSED" or "Unable to load workspace settings".
 
     This launcher:
-      1. Resolves the proxy from -ProxyUrl, the Windows system proxy
+      1. Completely exits running Codex desktop processes in the current user
+         session FIRST (including tray residents and child processes), before
+         any proxy check or network request, so an old session cannot keep
+         sending requests through a newly switched proxy node. System services
+         in session 0 (e.g. codex-windows-sandbox-service) are never touched.
+      2. Resolves the proxy from -ProxyUrl, the Windows system proxy
          (HKCU Internet Settings) or inherited HTTP(S)_PROXY variables.
          TUN / VPN / PAC-only setups without a static HTTP proxy can start
          directly (proxy variables are cleared for the child process).
-      2. Verifies the proxy endpoint is reachable over TCP (when a proxy is used).
-      3. Completely exits running Codex desktop processes in the current user
-         session (including tray residents and child processes) so an old
-         instance without proxy variables is not reused. System services in
-         session 0 (e.g. codex-windows-sandbox-service) are never touched.
-      4. Launches Codex with HTTP_PROXY / HTTPS_PROXY / NO_PROXY (or ALL_PROXY
+      3. Verifies the proxy endpoint is reachable over TCP (when a proxy is used).
+      4. Detects the current egress IP through the proxy and compares it with
+         the last recorded node; if the node changed, asks the user to confirm
+         with a Yes/No dialog (default: No, do not launch).
+      5. Launches Codex with HTTP_PROXY / HTTPS_PROXY / NO_PROXY (or ALL_PROXY
          for SOCKS) set for the new process tree.
-      5. Optionally performs a best-effort post-launch check against Codex
+      6. Optionally performs a best-effort post-launch check against Codex
          desktop logs (hasAccount=true / workspace routing discovery failed).
 
     The script only operates locally. It does not collect or transmit any data.
@@ -46,6 +50,16 @@
 
 .PARAMETER LogPath
     Path to the log file. Defaults to .\logs\launcher.log next to this script.
+
+.PARAMETER NodeStatePath
+    Path to the local node state file used to remember the last egress IP.
+    Defaults to .\logs\last-node.json next to this script.
+
+.PARAMETER NodeCheckTimeoutSeconds
+    Timeout in seconds for each egress IP lookup request. Default: 8.
+
+.PARAMETER SkipNodeCheck
+    Skip the proxy node change detection before launching.
 
 .PARAMETER NoPostCheck
     Skip the post-launch log check.
@@ -92,6 +106,7 @@
     Exit codes:
       0  Pre-flight OK and (unless -NoLaunch / -Diagnose) launch completed.
       1  Pre-flight or launch failed. See log for details.
+      2  Node changed and the user did not confirm launching with the new node.
 #>
 [CmdletBinding()]
 param(
@@ -100,6 +115,9 @@ param(
     [switch]$RequireProxy,
     [string]$ExecutablePath,
     [string]$LogPath,
+    [string]$NodeStatePath,
+    [int]$NodeCheckTimeoutSeconds = 8,
+    [switch]$SkipNodeCheck,
     [int]$PostCheckTimeoutSeconds = 25,
     [string[]]$ExtraProcessNames = @(),
     [string[]]$ExcludeProcessNames = @('codex-windows-sandbox-service'),
@@ -115,6 +133,9 @@ $scriptDir = $PSScriptRoot
 
 if ([string]::IsNullOrWhiteSpace($LogPath)) {
     $LogPath = Join-Path (Join-Path $scriptDir 'logs') 'launcher.log'
+}
+if ([string]::IsNullOrWhiteSpace($NodeStatePath)) {
+    $NodeStatePath = Join-Path (Join-Path $scriptDir 'logs') 'last-node.json'
 }
 $logDir = Split-Path -Parent $LogPath
 if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
@@ -382,6 +403,161 @@ function Build-NoProxyList {
     return ((@($tokens | Select-Object -Unique)) -join ',')
 }
 
+function Get-CurlProxyArg {
+    param($Proxy)
+    if (-not $Proxy -or $Proxy.Mode -eq 'Direct') { return '' }
+    $scheme = 'http'
+    if ($Proxy.Mode -eq 'Socks') {
+        $scheme = [string]$Proxy.Scheme
+        if ([string]::IsNullOrWhiteSpace($scheme)) { $scheme = 'socks5h' }
+    }
+    $authPrefix = ''
+    if ($Proxy.UserInfo) { $authPrefix = $Proxy.UserInfo + '@' }
+    return ('{0}://{1}{2}' -f $scheme, $authPrefix, (Format-UrlHost -TargetHost $Proxy.Host -Port $Proxy.Port))
+}
+
+function Invoke-CurlText {
+    param(
+        [string]$Url,
+        [string]$ProxyArg,
+        [int]$TimeoutSeconds = 8
+    )
+    $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
+    if (-not $curl) {
+        return @{ Success = $false; Text = ''; Error = '未找到 curl.exe，无法检测出口节点' }
+    }
+    $safeProxy = ''
+    $noProxyArg = '--noproxy "*"'
+    if (-not [string]::IsNullOrWhiteSpace($ProxyArg)) {
+        $safeProxy = '--proxy "' + ($ProxyArg -replace '"', '') + '"'
+        $noProxyArg = '--noproxy ""'
+    }
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $curl.Source
+        $psi.Arguments = ('-fsSL --max-time {0} --connect-timeout 5 {1} {2} "{3}"' -f $TimeoutSeconds, $noProxyArg, $safeProxy, $Url)
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        $p.WaitForExit()
+        $out = $outTask.Result
+        $err = $errTask.Result
+        if ($p.ExitCode -ne 0) {
+            $msg = ($err -replace '\s+', ' ').Trim()
+            if (-not $msg) { $msg = 'curl 退出码 ' + $p.ExitCode }
+            return @{ Success = $false; Text = ''; Error = (Protect-ProxyText $msg) }
+        }
+        return @{ Success = $true; Text = $out.Trim(); Error = '' }
+    } catch {
+        return @{ Success = $false; Text = ''; Error = (Protect-ProxyText $_.Exception.Message) }
+    }
+}
+
+function Get-EgressNodeInfo {
+    param(
+        $Proxy,
+        [int]$TimeoutSeconds = 8
+    )
+    $proxyArg = Get-CurlProxyArg $Proxy
+    $lastError = ''
+    foreach ($url in @('https://api.ipify.org', 'https://ipinfo.io/ip')) {
+        $res = Invoke-CurlText -Url $url -ProxyArg $proxyArg -TimeoutSeconds $TimeoutSeconds
+        if (-not $res.Success) {
+            $lastError = $res.Error
+            continue
+        }
+        $text = ($res.Text -replace '\s+', '').Trim()
+        $isIp = ($text -match '^(?:\d{1,3}\.){3}\d{1,3}$') -or ($text -match '^[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}$')
+        if ($isIp) {
+            return @{ Success = $true; Ip = $text; Url = $url; Error = '' }
+        }
+        $lastError = '节点检测接口返回了非 IP 内容'
+    }
+    if ([string]::IsNullOrWhiteSpace($lastError)) { $lastError = '未知错误' }
+    return @{ Success = $false; Ip = ''; Url = ''; Error = (Protect-ProxyText $lastError) }
+}
+
+function Read-NodeState {
+    param([string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return $null }
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+        $j = $raw | ConvertFrom-Json
+        if ($j -and $j.ip) {
+            return @{ ip = [string]$j.ip; updatedAt = [string]$j.updatedAt; source = [string]$j.source }
+        }
+    } catch {
+        Write-Log ("提示：读取节点状态文件失败（{0}）：{1}" -f $Path, $_.Exception.Message) 'WARN'
+    }
+    return $null
+}
+
+function Save-NodeState {
+    param(
+        [string]$Path,
+        [string]$Ip,
+        [string]$Source,
+        $Proxy
+    )
+    try {
+        $dir = Split-Path -Parent $Path
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        $endpoint = ''
+        if ($Proxy -and $Proxy.Host) { $endpoint = Format-UrlHost -TargetHost $Proxy.Host -Port $Proxy.Port }
+        $obj = [ordered]@{
+            ip            = $Ip
+            updatedAt     = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+            source        = $Source
+            proxyMode     = [string]$Proxy.Mode
+            proxyEndpoint = $endpoint
+        }
+        $json = ($obj | ConvertTo-Json) + "`r`n"
+        [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {
+        Write-Log ("提示：写入节点状态文件失败（{0}）：{1}" -f $Path, $_.Exception.Message) 'WARN'
+    }
+}
+
+function Show-NodeChangePrompt {
+    param(
+        [string]$PreviousIp,
+        [string]$CurrentIp,
+        [string]$LastUpdated
+    )
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        if ([string]::IsNullOrWhiteSpace($LastUpdated)) { $LastUpdated = '未知' }
+        $message = @"
+检测到代理节点已变化，是否使用新节点启动 Codex？
+
+上一次节点出口 IP：$PreviousIp
+本次节点出口 IP：$CurrentIp
+上次记录时间：$LastUpdated
+
+点击“是”使用新节点启动；点击“否”或关闭窗口将取消启动（默认不启动）。
+"@
+        $result = [System.Windows.Forms.MessageBox]::Show(
+            $message,
+            'Codex Proxy Launcher - 节点变更确认',
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning,
+            [System.Windows.Forms.MessageBoxDefaultButton]::Button2,
+            [System.Windows.Forms.MessageBoxOptions]::DefaultDesktopOnly
+        )
+        return ($result -eq [System.Windows.Forms.DialogResult]::Yes)
+    } catch {
+        Write-Log ("弹窗显示失败：{0}；按默认策略不启动。" -f $_.Exception.Message) 'ERROR'
+        return $false
+    }
+}
+
 # ---------- 诊断模式（只读，不杀进程、不启动） ----------
 if ($Diagnose) {
     Write-Host '=== Codex Proxy Launcher 诊断 ==='
@@ -395,6 +571,16 @@ if ($Diagnose) {
     $info = Resolve-ProxyInfo -ExplicitUrl $ProxyUrl -NoProxyMode:$NoProxy
     Write-Host ('解析结果: Mode={0} Source={1} Url={2}' -f $info.Mode, $info.Source, $info.RawText)
     if ($info.Host) { Write-Host ('端口可达: ' + (Test-TcpPort -TargetHost $info.Host -Port $info.Port)) }
+    $lastNode = Read-NodeState -Path $NodeStatePath
+    if ($lastNode) { Write-Host ('上次节点出口 IP: {0}（记录时间：{1}）' -f $lastNode.ip, $lastNode.updatedAt) }
+    else { Write-Host '上次节点出口 IP: 尚无记录' }
+    if ($SkipNodeCheck) {
+        Write-Host '当前节点出口 IP: 已指定 -SkipNodeCheck，跳过检测'
+    } else {
+        $egress = Get-EgressNodeInfo -Proxy $info -TimeoutSeconds $NodeCheckTimeoutSeconds
+        if ($egress.Success) { Write-Host ('当前节点出口 IP: ' + $egress.Ip) }
+        else { Write-Host ('当前节点出口 IP: 检测失败（' + $egress.Error + '）') }
+    }
     $procs = @(Get-TargetProcesses)
     Write-Host ('匹配到的 Codex 桌面进程（{0} 个）: {1}' -f $procs.Count, (Format-ProcessList $procs))
     $logRoot = Join-Path $env:LOCALAPPDATA 'Codex\Logs'
@@ -409,38 +595,14 @@ if ($Diagnose) {
 # ---------- 正常启动流程 ----------
 Write-Log '=== 启动前自检开始 ==='
 
-$pkgInfo = Get-CodexPackageInfo
-if ($pkgInfo) { Write-Log ('检测到 Codex 版本：{0}' -f $pkgInfo.Version) }
-
-# 1) 代理解析与自检
-$proxy = Resolve-ProxyInfo -ExplicitUrl $ProxyUrl -NoProxyMode:$NoProxy
-
-if ($proxy.Mode -eq 'Direct') {
-    if ($RequireProxy) {
-        $msg = '自检失败：未检测到可用的 HTTP 系统代理，且指定了 -RequireProxy。请开启系统代理或用 -ProxyUrl 指定。'
-        if ($proxy.Note) { $msg += ' ' + $proxy.Note }
-        Fail $msg
-    }
-    if ($proxy.Note) { Write-Log ('提示：' + $proxy.Note) 'WARN' }
-    Write-Log '提示：未检测到静态 HTTP 代理，将以无代理方式启动（适用于 TUN / VPN / 直连）。' 'WARN'
-    Clear-ProxyEnvironment
-} else {
-    if (-not (Test-TcpPort -TargetHost $proxy.Host -Port $proxy.Port)) {
-        Fail ("自检失败：代理 {0}:{1} 端口不可达，请确认代理软件正在运行且端口/节点可用。" -f $proxy.Host, $proxy.Port)
-    }
-    Write-Log ("自检通过：{0} {1}:{2}（来源：{3}）已开启且端口可达。" -f $proxy.Mode, $proxy.Host, $proxy.Port, $proxy.Source)
-    if ($proxy.Mode -eq 'Socks') {
-        Write-Log '提示：检测到 SOCKS 代理，将设置 ALL_PROXY；Codex 对 SOCKS 的支持取决于其内部组件，如不可用请改用 HTTP/mixed 端口或 TUN 模式。' 'WARN'
-    }
-}
-
-# 2) 完全退出已运行的 Codex 桌面会话（含托盘驻留），避免旧实例沿用无代理环境变量
+# 0) 第一优先级：在做任何代理检查/网络请求之前，先完全退出旧 Codex 进程。
+#    如果代理节点已经切换，旧 Codex 多运行一秒就多一秒通过新节点发请求的风控暴露。
 if ($NoCleanup) {
     Write-Log '已指定 -NoCleanup，跳过退出旧进程（注意：已运行的旧实例不会获得新的代理环境变量）。' 'WARN'
 } else {
 $running = @(Get-TargetProcesses)
 if ($running.Count -gt 0) {
-    Write-Log ("发现正在运行的 Codex 进程 {0} 个：{1}，先完全退出再启动。" -f $running.Count, (Format-ProcessList $running))
+    Write-Log ("发现正在运行的 Codex 进程 {0} 个：{1}，优先完全退出。" -f $running.Count, (Format-ProcessList $running))
     foreach ($p in $running) {
         try {
             if ($p.ProcessName -eq 'ChatGPT' -and $p.MainWindowHandle -ne [IntPtr]::Zero) { [void]$p.CloseMainWindow() }
@@ -469,9 +631,64 @@ if ($running.Count -gt 0) {
 }
 }
 
+$pkgInfo = Get-CodexPackageInfo
+if ($pkgInfo) { Write-Log ('检测到 Codex 版本：{0}' -f $pkgInfo.Version) }
+
+# 1) 代理解析与自检
+$proxy = Resolve-ProxyInfo -ExplicitUrl $ProxyUrl -NoProxyMode:$NoProxy
+
+if ($proxy.Mode -eq 'Direct') {
+    if ($RequireProxy) {
+        $msg = '自检失败：未检测到可用的 HTTP 系统代理，且指定了 -RequireProxy。请开启系统代理或用 -ProxyUrl 指定。'
+        if ($proxy.Note) { $msg += ' ' + $proxy.Note }
+        Fail $msg
+    }
+    if ($proxy.Note) { Write-Log ('提示：' + $proxy.Note) 'WARN' }
+    Write-Log '提示：未检测到静态 HTTP 代理，将以无代理方式启动（适用于 TUN / VPN / 直连）。' 'WARN'
+    Clear-ProxyEnvironment
+} else {
+    if (-not (Test-TcpPort -TargetHost $proxy.Host -Port $proxy.Port)) {
+        Fail ("自检失败：代理 {0}:{1} 端口不可达，请确认代理软件正在运行且端口/节点可用。" -f $proxy.Host, $proxy.Port)
+    }
+    Write-Log ("自检通过：{0} {1}:{2}（来源：{3}）已开启且端口可达。" -f $proxy.Mode, $proxy.Host, $proxy.Port, $proxy.Source)
+    if ($proxy.Mode -eq 'Socks') {
+        Write-Log '提示：检测到 SOCKS 代理，将设置 ALL_PROXY；Codex 对 SOCKS 的支持取决于其内部组件，如不可用请改用 HTTP/mixed 端口或 TUN 模式。' 'WARN'
+    }
+}
+
+# 旧 Codex 已在流程最开始退出，这里无需再次清理。
+
 if ($NoLaunch) {
     Write-Log '已指定 -NoLaunch，仅完成自检，不启动 Codex。'
     exit 0
+}
+
+# 2.5) 节点变更检测：旧 Codex 已完全退出，若出口 IP 与上次不一致则必须用户确认才启动
+if (-not $SkipNodeCheck) {
+    Write-Log '正在检测当前代理节点出口 IP...'
+    $egress = Get-EgressNodeInfo -Proxy $proxy -TimeoutSeconds $NodeCheckTimeoutSeconds
+    if (-not $egress.Success) {
+        Write-Log ("提示：无法检测当前出口节点（{0}），跳过节点变更比对。" -f $egress.Error) 'WARN'
+    } else {
+        $lastNode = Read-NodeState -Path $NodeStatePath
+        $curIp = $egress.Ip
+        if (-not $lastNode) {
+            Write-Log ("首次记录当前节点出口 IP：{0}（后续启动将自动比对节点变化）。" -f $curIp)
+            Save-NodeState -Path $NodeStatePath -Ip $curIp -Source $egress.Url -Proxy $proxy
+        } elseif ($lastNode.ip -ne $curIp) {
+            Write-Log ("检测到节点变化：上一次 {0} → 本次 {1}。" -f $lastNode.ip, $curIp) 'WARN'
+            $confirmed = Show-NodeChangePrompt -PreviousIp $lastNode.ip -CurrentIp $curIp -LastUpdated $lastNode.updatedAt
+            if (-not $confirmed) {
+                Write-Log '用户未确认使用新节点，已取消启动（默认不启动；旧 Codex 已提前退出）。' 'WARN'
+                exit 2
+            }
+            Write-Log '用户已确认使用新节点，继续启动。'
+            Save-NodeState -Path $NodeStatePath -Ip $curIp -Source $egress.Url -Proxy $proxy
+        } else {
+            Write-Log ("节点未变化：出口 IP {0}。" -f $curIp)
+            Save-NodeState -Path $NodeStatePath -Ip $curIp -Source $egress.Url -Proxy $proxy
+        }
+    }
 }
 
 # 3) 注入代理环境变量并启动

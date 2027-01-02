@@ -49,8 +49,9 @@
 | **多级代理回退链**<br>按 `-ProxyUrl` → Windows 系统代理（WinINET 注册表）→ 继承的 `HTTP(S)_PROXY` / `ALL_PROXY` → 无静态代理依次解析，不写死端口号。 | **HTTP + SOCKS + IPv6**<br>支持 HTTP 代理与尽力而为的 SOCKS（`ALL_PROXY`）；支持 `http://user:pass@host:port` 和 `http://[::1]:7897`。 |
 | **端口可达性检查**<br>启动前校验代理端口 TCP 可达；`NO_PROXY` 自动合并默认本地网段、既有变量和系统“忽略代理”列表。 | **干净的进程重启**<br>结束当前用户会话内的旧 Codex 进程（含托盘驻留、子进程），跳过 Session 0 系统服务；可用 `-NoCleanup` 关闭。 |
 | **自动探测入口**<br>依次查找 WindowsApps 别名与 `OpenAI.Codex` 安装包内的 `app\ChatGPT.exe` / `app\Codex.exe`。 | **启动后日志自检**<br>递归扫描 `%LOCALAPPDATA%\Codex\Logs` 最新日志，检查 `hasAccount=true` 与 `workspace routing discovery failed`。 |
-| **只读诊断模式**<br>`-Diagnose` 输出 Codex 版本、入口、代理解析、匹配进程与日志目录，方便反馈 Issue。 | **日志与凭据安全**<br>日志写入 `src\logs\launcher.log`，代理 URL 中的账号密码自动打码为 `***@`。 |
-| **固定快捷方式图标**<br>`Install-Shortcut.ps1` 一键创建桌面快捷方式，图标存放在项目内，不受 WindowsApps 版本目录变化影响。 | **Clash 规则示例**<br>附带 Clash Verge / Mihomo 的 OpenAI 域名分流增强示例，直接解决直连超时问题。 |
+| **只读诊断模式**<br>`-Diagnose` 输出 Codex 版本、入口、代理解析、匹配进程、上次/当前出口 IP 与日志目录，方便反馈 Issue。 | **日志与凭据安全**<br>日志写入 `src\logs\launcher.log`，代理 URL 中的账号密码自动打码为 `***@`。 |
+| **固定快捷方式图标**<br>`Install-Shortcut.ps1` 一键创建桌面快捷方式，图标存放在项目内，不受 WindowsApps 版本目录变化影响。 | **节点变更确认**<br>启动前通过代理查询当前出口 IP 并与上次记录比对；节点不一致时弹窗提醒，默认不启动，只有用户点击“是”确认后才用新节点启动。 |
+| **Clash 规则示例**<br>附带 Clash Verge / Mihomo 的 OpenAI 域名分流增强示例，直接解决直连超时问题。 | **换节点流程**<br>建议先完全退出 Codex → 切换节点 → 再启动；启动时若检测到出口 IP 变化会要求二次确认。 |
 
 ---
 
@@ -70,12 +71,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\src\Install-Shortcut.ps1 -
 
 ### 2. 双击快捷方式启动
 
-之后每次双击桌面快捷方式即可，脚本自动完成：**自检 → 清理旧进程 → 注入代理 → 启动 Codex → 日志确认**。
+之后每次双击桌面快捷方式即可，脚本自动完成：**先清理旧 Codex 进程 → 代理解析与自检 → 节点变更检测 → 注入代理 → 启动 Codex → 日志确认**。
+
+> 启动器会**先完全退出旧 Codex 进程**，再解析代理和检测节点，避免代理已经切换到新节点时，旧会话继续通过新节点发送请求。
 
 ```powershell
 # 也可以直接运行双击入口
 .\src\Start-CodexWithSystemProxy.cmd
 ```
+
+首次启动会记录当前节点出口 IP 到 `src\logs\last-node.json`，不弹窗；之后每次启动都会重新查询当前出口 IP：
+
+- 与上次一致：直接继续启动
+- 与上次不一致：弹出「节点变更确认」窗口，显示上一次 IP、本次 IP 和记录时间
+  - 点击 **是**：使用新节点继续启动，并更新记录
+  - 点击 **否** 或关闭窗口：取消启动（默认按钮为“否”）；旧 Codex 已经提前退出，不会继续挂在新节点上
+- 无法查询出口 IP（网络/接口异常）：日志记录 WARN 并跳过本次比对，不阻塞启动
+- 需要临时关闭检测：加 `-SkipNodeCheck`；重新建立基线可删除 `src\logs\last-node.json`
 
 ### 3. 出问题先诊断
 
@@ -167,6 +179,9 @@ Codex 是闭源、自动更新的应用，启动器无法控制它，只能**减
 | `-RequireProxy` | 关 | 未检测到可用代理时报错退出，而不是回退为无代理启动 |
 | `-ExecutablePath` | 自动探测 | Codex 启动入口 |
 | `-LogPath` | `src\logs\launcher.log` | 日志路径 |
+| `-NodeStatePath` | `src\logs\last-node.json` | 上一次节点出口 IP 记录文件 |
+| `-NodeCheckTimeoutSeconds` | `8` | 每次出口 IP 查询的超时秒数 |
+| `-SkipNodeCheck` | 关 | 跳过启动前的节点变更检测 |
 | `-NoLaunch` | 关 | 只做自检和清理，不启动 Codex |
 | `-NoPostCheck` | 关 | 跳过启动后的日志检查 |
 | `-PostCheckTimeoutSeconds` | `25` | 等待账号就绪日志的秒数 |
@@ -176,7 +191,7 @@ Codex 是闭源、自动更新的应用，启动器无法控制它，只能**减
 | `-ExtraProcessNames` | 空 | 额外视为 Codex 进程并需要关闭的进程名（不含 `.exe`） |
 | `-ExcludeProcessNames` | `codex-windows-sandbox-service` | 永远不关闭的进程名 |
 
-退出码：`0` 成功；`1` 自检或启动失败（详见日志）。
+退出码：`0` 成功；`1` 自检或启动失败（详见日志）；`2` 节点已变化但用户未确认，已取消启动。
 
 ### `Install-Shortcut.ps1`
 
@@ -269,7 +284,7 @@ dial DIRECT (match GeoIP/cn) ... chatgpt.com:443 error: dial tcp ...:443: i/o ti
 │  │  ├─ codex-proxy.ico               # 快捷方式固定图标
 │  │  ├─ codex-proxy.png               # README 图标（浅色主题）
 │  │  └─ codex-proxy-white.png         # README 图标（深色主题）
-│  └─ logs/                            # 运行日志（Git 忽略）
+│  └─ logs/                            # 运行日志与 last-node.json（Git 忽略）
 ├─ docs/
 │  └─ clash-verge-openai-rules.yaml    # Clash 规则增强示例
 ├─ _backup/                            # 本地原始备份（Git 忽略）
@@ -282,9 +297,10 @@ dial DIRECT (match GeoIP/cn) ... chatgpt.com:443 error: dial tcp ...:443: i/o ti
 
 ## 兼容性与限制
 
-- 已在 Windows 11 + Codex 桌面版 `26.1218.14179.0`（2026-12-29）上验证。
+- 已在 Windows 11 + Codex 桌面版 `26.1218.20922.0`（2027-01-02）上验证。
 - 启动后检查依赖 Codex 未公开的内部日志字段（`hasAccount=true`、`workspace routing discovery failed`），仅作 best-effort 提示。
-- 仅支持 Windows（依赖 WinINET 系统代理注册表、PowerShell、`WScript.Shell`）。
+- 节点变更检测以当前出口 IP 作为节点指纹：通过 `curl.exe` 经当前代理访问 `https://api.ipify.org`（失败回退 `https://ipinfo.io/ip`）。同一 IP 的不同节点不会触发提醒；动态节点出口 IP 变化会触发提醒；查询失败时日志记录 WARN 并跳过比对。
+- 仅支持 Windows（依赖 WinINET 系统代理注册表、PowerShell、`WScript.Shell`；节点检测需要系统自带的 `curl.exe`）。
 - 不会修改系统/用户级环境变量，也不会常驻后台。
 - 不评估 PAC 脚本；SOCKS 仅尽力而为。
 
@@ -302,7 +318,7 @@ dial DIRECT (match GeoIP/cn) ... chatgpt.com:443 error: dial tcp ...:443: i/o ti
 
 ## English
 
-A small Windows launcher for the Codex desktop app. It detects the Windows system proxy (or takes an explicit / no-proxy mode), cleanly restarts stale Codex processes, injects proxy environment variables, and verifies startup via local logs.
+A small Windows launcher for the Codex desktop app. It detects the Windows system proxy (or takes an explicit / no-proxy mode), compares the current egress IP with the previous launch and asks for confirmation when the proxy node changed, cleanly restarts stale Codex processes, injects proxy environment variables, and verifies startup via local logs.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\src\Install-Shortcut.ps1

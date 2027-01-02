@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Node change detection before launch: the launcher now closes all old Codex processes as its very first action (before resolving the proxy or making any network request), so the old session cannot keep using a newly switched node; it then queries the current egress IP through the resolved proxy (`api.ipify.org`, fallback `ipinfo.io/ip`) and compares it with the last recorded node in `src\logs\last-node.json`.
+- When the egress IP differs from the previous launch, a Yes/No confirmation dialog is shown (default: No). Only clicking Yes starts Codex with the new node and updates the saved state; otherwise the launch is cancelled with exit code 2.
+- New parameters `-NodeStatePath`, `-NodeCheckTimeoutSeconds`, and `-SkipNodeCheck`; `-Diagnose` now also prints the last and current egress IP.
+
 ## 0.2.0 - 2026-12-29
 
 ### Added
